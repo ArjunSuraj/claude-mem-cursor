@@ -20,6 +20,10 @@ import {
   type MindConfig,
   type MindStats,
   type MemorySearchResult,
+  type SearchOptions,
+  type AskOptions,
+  type AskResult,
+  type GroundingInfo,
   DEFAULT_CONFIG,
 } from "../types.js";
 import { generateId, estimateTokens } from "../utils/helpers.js";
@@ -93,11 +97,13 @@ export class Mind {
   private config: MindConfig;
   private sessionId: string;
   private initialized = false;
+  private resolvedMemoryPath: string;
 
-  private constructor(memvid: Memvid, config: MindConfig) {
+  private constructor(memvid: Memvid, config: MindConfig, resolvedMemoryPath: string) {
     this.memvid = memvid;
     this.config = config;
     this.sessionId = generateId();
+    this.resolvedMemoryPath = resolvedMemoryPath;
   }
 
   /**
@@ -167,7 +173,7 @@ export class Mind {
       }
     });
 
-    const mind = new Mind(memvid, config);
+    const mind = new Mind(memvid, config, memoryPath);
     mind.initialized = true;
 
     // Prune old backups (keep only most recent 3)
@@ -233,18 +239,55 @@ export class Mind {
   }
 
   /**
-   * Search memories by query (uses fast lexical search)
+   * Search memories by query
+   * 
+   * Uses hybrid search (auto) by default for better conceptual matching.
+   * Adaptive retrieval automatically determines optimal result count.
+   * 
+   * @param query - Search query string
+   * @param options - Search options (mode, adaptive, etc.)
    */
-  async search(query: string, limit = 10): Promise<MemorySearchResult[]> {
+  async search(query: string, options: SearchOptions = {}): Promise<MemorySearchResult[]> {
     return this.withLock(async () => {
-      return this.searchUnlocked(query, limit);
+      return this.searchUnlocked(query, options);
     });
   }
 
-  private async searchUnlocked(query: string, limit: number): Promise<MemorySearchResult[]> {
-    const results = await this.memvid.find(query, { k: limit, mode: "lex" });
+  private async searchUnlocked(query: string, options: SearchOptions = {}): Promise<MemorySearchResult[]> {
+    // Merge with config defaults
+    const searchOptions = {
+      limit: options.limit ?? 10,
+      mode: options.mode ?? this.config.defaultSearchMode,
+      adaptive: options.adaptive ?? this.config.defaultAdaptive,
+      minRelevancy: options.minRelevancy ?? this.config.defaultMinRelevancy,
+      maxK: options.maxK ?? 25,
+      adaptiveStrategy: options.adaptiveStrategy ?? this.config.defaultAdaptiveStrategy,
+    };
 
-    return (results.frames || []).map((frame: any) => ({
+    // Build SDK options
+    const sdkOptions: Record<string, unknown> = {
+      k: searchOptions.limit,
+      mode: searchOptions.mode,
+    };
+
+    // Add adaptive options if enabled
+    if (searchOptions.adaptive) {
+      sdkOptions.adaptive = true;
+      sdkOptions.minRelevancy = searchOptions.minRelevancy;
+      sdkOptions.maxK = searchOptions.maxK;
+      sdkOptions.adaptiveStrategy = searchOptions.adaptiveStrategy;
+    }
+
+    if (this.config.debug) {
+      console.error(`[memvid-mind] Search: "${query}" with options:`, sdkOptions);
+    }
+
+    const results = await this.memvid.find(query, sdkOptions);
+
+    // SDK can return hits or frames depending on version
+    const frames = results.hits || results.frames || [];
+
+    return frames.map((frame: any) => ({
       observation: {
         id: frame.metadata?.observationId || frame.frame_id,
         timestamp: frame.metadata?.timestamp || 0,
@@ -260,19 +303,105 @@ export class Mind {
   }
 
   /**
-   * Ask the memory a question (uses fast lexical search)
+   * Ask the memory a question
+   * 
+   * Uses hybrid search (auto) by default for better semantic understanding.
+   * Can include grounding information to detect potential hallucinations.
+   * 
+   * @param question - Question to ask
+   * @param options - Ask options (mode, grounding, etc.)
    */
-  async ask(question: string): Promise<string> {
+  async ask(question: string, options: AskOptions = {}): Promise<AskResult> {
     return this.withLock(async () => {
-      const result = await this.memvid.ask(question, { k: 5, mode: "lex" });
-      return result.answer || "No relevant memories found.";
+      // Merge with config defaults
+      const askOptions = {
+        limit: options.limit ?? 5,
+        mode: options.mode ?? this.config.defaultSearchMode,
+        adaptive: options.adaptive ?? this.config.defaultAdaptive,
+        minRelevancy: options.minRelevancy ?? this.config.defaultMinRelevancy,
+        maxK: options.maxK ?? 15,
+        adaptiveStrategy: options.adaptiveStrategy ?? this.config.defaultAdaptiveStrategy,
+        includeGrounding: options.includeGrounding ?? false,
+      };
+
+      // Build SDK options
+      const sdkOptions: Record<string, unknown> = {
+        k: askOptions.limit,
+        mode: askOptions.mode,
+      };
+
+      // Add adaptive options if enabled
+      if (askOptions.adaptive) {
+        sdkOptions.adaptive = true;
+        sdkOptions.minRelevancy = askOptions.minRelevancy;
+        sdkOptions.maxK = askOptions.maxK;
+        sdkOptions.adaptiveStrategy = askOptions.adaptiveStrategy;
+      }
+
+      if (this.config.debug) {
+        console.error(`[memvid-mind] Ask: "${question}" with options:`, sdkOptions);
+      }
+
+      const result = await this.memvid.ask(question, sdkOptions);
+
+      // Build response with optional grounding info
+      const askResult: AskResult = {
+        answer: result.answer || "No relevant memories found.",
+      };
+
+      // Extract grounding info if available and requested
+      if (askOptions.includeGrounding && result.grounding) {
+        askResult.grounding = {
+          score: result.grounding.score ?? 0,
+          label: result.grounding.label ?? "LOW",
+          sentenceCount: result.grounding.sentence_count ?? 0,
+          groundedSentences: result.grounding.grounded_sentences ?? 0,
+          hasWarning: result.grounding.has_warning ?? false,
+          warningReason: result.grounding.warning_reason,
+        } as GroundingInfo;
+      }
+
+      // Include source hits if available
+      if (result.hits) {
+        askResult.sources = result.hits.map((hit: any) => ({
+          observation: {
+            id: hit.metadata?.observationId || hit.frame_id,
+            timestamp: hit.metadata?.timestamp || 0,
+            type: hit.label as ObservationType,
+            tool: hit.metadata?.tool,
+            summary: hit.title?.replace(/^\[.*?\]\s*/, "") || "",
+            content: hit.text || "",
+            metadata: hit.metadata,
+          },
+          score: hit.score || 0,
+          snippet: hit.snippet || hit.text?.slice(0, 200) || "",
+        }));
+      }
+
+      return askResult;
     });
   }
 
   /**
-   * Get context for session start
+   * Ask the memory a question (simplified API, returns string only)
+   * 
+   * @deprecated Use ask() with options for full functionality
    */
-  async getContext(query?: string): Promise<InjectedContext> {
+  async askSimple(question: string): Promise<string> {
+    const result = await this.ask(question);
+    return result.answer;
+  }
+
+  /**
+   * Get context for session start
+   * 
+   * Uses adaptive retrieval when a query is provided to get
+   * right-sized relevant context without noise.
+   * 
+   * @param query - Optional query to find relevant memories
+   * @param options - Search options for relevant memory lookup
+   */
+  async getContext(query?: string, options: SearchOptions = {}): Promise<InjectedContext> {
     return this.withLock(async () => {
       // Get recent observations via timeline
       const timeline = await this.memvid.timeline({
@@ -304,9 +433,20 @@ export class Mind {
       );
 
       // Get relevant memories if query provided
+      // Use higher minRelevancy for context to reduce noise
       let relevantMemories: Observation[] = [];
       if (query) {
-        const searchResults = await this.searchUnlocked(query, 10);
+        const contextSearchOptions: SearchOptions = {
+          limit: options.limit ?? 10,
+          mode: options.mode ?? this.config.defaultSearchMode,
+          adaptive: options.adaptive ?? this.config.defaultAdaptive,
+          // Use higher relevancy threshold for context injection
+          minRelevancy: options.minRelevancy ?? 0.6,
+          maxK: options.maxK ?? 15,
+          // Use cliff strategy for context - better at finding topic clusters
+          adaptiveStrategy: options.adaptiveStrategy ?? "cliff",
+        };
+        const searchResults = await this.searchUnlocked(query, contextSearchOptions);
         relevantMemories = searchResults.map((r) => r.observation);
       }
 
@@ -396,7 +536,7 @@ export class Mind {
    * Get the memory file path
    */
   getMemoryPath(): string {
-    return resolve(process.cwd(), this.config.memoryPath);
+    return this.resolvedMemoryPath;
   }
 
   /**

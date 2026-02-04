@@ -18,6 +18,13 @@ export type {
   MemorySearchResult,
   HookInput,
   HookOutput,
+  // Search types
+  SearchMode,
+  AdaptiveStrategy,
+  SearchOptions,
+  AskOptions,
+  AskResult,
+  GroundingInfo,
 } from "./types.js";
 export { DEFAULT_CONFIG } from "./types.js";
 export {

@@ -13,7 +13,12 @@ var DEFAULT_CONFIG = {
   maxContextTokens: 2e3,
   autoCompress: true,
   minConfidence: 0.6,
-  debug: false
+  debug: false,
+  // Search defaults - use hybrid mode with adaptive retrieval
+  defaultSearchMode: "auto",
+  defaultAdaptive: true,
+  defaultMinRelevancy: 0.5,
+  defaultAdaptiveStrategy: "combined"
 };
 function generateId() {
   return randomBytes(8).toString("hex");
@@ -95,10 +100,12 @@ var Mind = class _Mind {
   config;
   sessionId;
   initialized = false;
-  constructor(memvid, config) {
+  resolvedMemoryPath;
+  constructor(memvid, config, resolvedMemoryPath) {
     this.memvid = memvid;
     this.config = config;
     this.sessionId = generateId();
+    this.resolvedMemoryPath = resolvedMemoryPath;
   }
   /**
    * Open or create a Mind instance
@@ -152,7 +159,7 @@ var Mind = class _Mind {
         throw openError;
       }
     });
-    const mind = new _Mind(memvid, config);
+    const mind = new _Mind(memvid, config, memoryPath);
     mind.initialized = true;
     pruneBackups(memoryPath, 3);
     if (config.debug) {
@@ -202,16 +209,44 @@ var Mind = class _Mind {
     return frameId;
   }
   /**
-   * Search memories by query (uses fast lexical search)
+   * Search memories by query
+   * 
+   * Uses hybrid search (auto) by default for better conceptual matching.
+   * Adaptive retrieval automatically determines optimal result count.
+   * 
+   * @param query - Search query string
+   * @param options - Search options (mode, adaptive, etc.)
    */
-  async search(query, limit = 10) {
+  async search(query, options = {}) {
     return this.withLock(async () => {
-      return this.searchUnlocked(query, limit);
+      return this.searchUnlocked(query, options);
     });
   }
-  async searchUnlocked(query, limit) {
-    const results = await this.memvid.find(query, { k: limit, mode: "lex" });
-    return (results.frames || []).map((frame) => ({
+  async searchUnlocked(query, options = {}) {
+    const searchOptions = {
+      limit: options.limit ?? 10,
+      mode: options.mode ?? this.config.defaultSearchMode,
+      adaptive: options.adaptive ?? this.config.defaultAdaptive,
+      minRelevancy: options.minRelevancy ?? this.config.defaultMinRelevancy,
+      maxK: options.maxK ?? 25,
+      adaptiveStrategy: options.adaptiveStrategy ?? this.config.defaultAdaptiveStrategy
+    };
+    const sdkOptions = {
+      k: searchOptions.limit,
+      mode: searchOptions.mode
+    };
+    if (searchOptions.adaptive) {
+      sdkOptions.adaptive = true;
+      sdkOptions.minRelevancy = searchOptions.minRelevancy;
+      sdkOptions.maxK = searchOptions.maxK;
+      sdkOptions.adaptiveStrategy = searchOptions.adaptiveStrategy;
+    }
+    if (this.config.debug) {
+      console.error(`[memvid-mind] Search: "${query}" with options:`, sdkOptions);
+    }
+    const results = await this.memvid.find(query, sdkOptions);
+    const frames = results.hits || results.frames || [];
+    return frames.map((frame) => ({
       observation: {
         id: frame.metadata?.observationId || frame.frame_id,
         timestamp: frame.metadata?.timestamp || 0,
@@ -226,18 +261,89 @@ var Mind = class _Mind {
     }));
   }
   /**
-   * Ask the memory a question (uses fast lexical search)
+   * Ask the memory a question
+   * 
+   * Uses hybrid search (auto) by default for better semantic understanding.
+   * Can include grounding information to detect potential hallucinations.
+   * 
+   * @param question - Question to ask
+   * @param options - Ask options (mode, grounding, etc.)
    */
-  async ask(question) {
+  async ask(question, options = {}) {
     return this.withLock(async () => {
-      const result = await this.memvid.ask(question, { k: 5, mode: "lex" });
-      return result.answer || "No relevant memories found.";
+      const askOptions = {
+        limit: options.limit ?? 5,
+        mode: options.mode ?? this.config.defaultSearchMode,
+        adaptive: options.adaptive ?? this.config.defaultAdaptive,
+        minRelevancy: options.minRelevancy ?? this.config.defaultMinRelevancy,
+        maxK: options.maxK ?? 15,
+        adaptiveStrategy: options.adaptiveStrategy ?? this.config.defaultAdaptiveStrategy,
+        includeGrounding: options.includeGrounding ?? false
+      };
+      const sdkOptions = {
+        k: askOptions.limit,
+        mode: askOptions.mode
+      };
+      if (askOptions.adaptive) {
+        sdkOptions.adaptive = true;
+        sdkOptions.minRelevancy = askOptions.minRelevancy;
+        sdkOptions.maxK = askOptions.maxK;
+        sdkOptions.adaptiveStrategy = askOptions.adaptiveStrategy;
+      }
+      if (this.config.debug) {
+        console.error(`[memvid-mind] Ask: "${question}" with options:`, sdkOptions);
+      }
+      const result = await this.memvid.ask(question, sdkOptions);
+      const askResult = {
+        answer: result.answer || "No relevant memories found."
+      };
+      if (askOptions.includeGrounding && result.grounding) {
+        askResult.grounding = {
+          score: result.grounding.score ?? 0,
+          label: result.grounding.label ?? "LOW",
+          sentenceCount: result.grounding.sentence_count ?? 0,
+          groundedSentences: result.grounding.grounded_sentences ?? 0,
+          hasWarning: result.grounding.has_warning ?? false,
+          warningReason: result.grounding.warning_reason
+        };
+      }
+      if (result.hits) {
+        askResult.sources = result.hits.map((hit) => ({
+          observation: {
+            id: hit.metadata?.observationId || hit.frame_id,
+            timestamp: hit.metadata?.timestamp || 0,
+            type: hit.label,
+            tool: hit.metadata?.tool,
+            summary: hit.title?.replace(/^\[.*?\]\s*/, "") || "",
+            content: hit.text || "",
+            metadata: hit.metadata
+          },
+          score: hit.score || 0,
+          snippet: hit.snippet || hit.text?.slice(0, 200) || ""
+        }));
+      }
+      return askResult;
     });
   }
   /**
-   * Get context for session start
+   * Ask the memory a question (simplified API, returns string only)
+   * 
+   * @deprecated Use ask() with options for full functionality
    */
-  async getContext(query) {
+  async askSimple(question) {
+    const result = await this.ask(question);
+    return result.answer;
+  }
+  /**
+   * Get context for session start
+   * 
+   * Uses adaptive retrieval when a query is provided to get
+   * right-sized relevant context without noise.
+   * 
+   * @param query - Optional query to find relevant memories
+   * @param options - Search options for relevant memory lookup
+   */
+  async getContext(query, options = {}) {
     return this.withLock(async () => {
       const timeline = await this.memvid.timeline({
         limit: this.config.maxContextObservations,
@@ -263,7 +369,17 @@ var Mind = class _Mind {
       );
       let relevantMemories = [];
       if (query) {
-        const searchResults = await this.searchUnlocked(query, 10);
+        const contextSearchOptions = {
+          limit: options.limit ?? 10,
+          mode: options.mode ?? this.config.defaultSearchMode,
+          adaptive: options.adaptive ?? this.config.defaultAdaptive,
+          // Use higher relevancy threshold for context injection
+          minRelevancy: options.minRelevancy ?? 0.6,
+          maxK: options.maxK ?? 15,
+          // Use cliff strategy for context - better at finding topic clusters
+          adaptiveStrategy: options.adaptiveStrategy ?? "cliff"
+        };
+        const searchResults = await this.searchUnlocked(query, contextSearchOptions);
         relevantMemories = searchResults.map((r) => r.observation);
       }
       let tokenCount = 0;
@@ -339,7 +455,7 @@ var Mind = class _Mind {
    * Get the memory file path
    */
   getMemoryPath() {
-    return resolve(process.cwd(), this.config.memoryPath);
+    return this.resolvedMemoryPath;
   }
   /**
    * Check if initialized
@@ -360,42 +476,10 @@ async function captureFileChanges(mind) {
   try {
     const memoryPath = mind.getMemoryPath();
     const workDir = memoryPath.replace(/\/\.claude\/.*$/, "");
-    const allChangedFiles = [];
-    let gitDiffContent = "";
-    try {
-      const diffNames = execSync("git diff --name-only HEAD 2>/dev/null || git diff --name-only 2>/dev/null || echo ''", {
-        cwd: workDir,
-        encoding: "utf-8",
-        timeout: 3e3,
-        stdio: ["pipe", "pipe", "pipe"]
-      }).trim();
-      const stagedNames = execSync("git diff --cached --name-only 2>/dev/null || echo ''", {
-        cwd: workDir,
-        encoding: "utf-8",
-        timeout: 3e3,
-        stdio: ["pipe", "pipe", "pipe"]
-      }).trim();
-      const gitFiles = [.../* @__PURE__ */ new Set([
-        ...diffNames.split("\n").filter(Boolean),
-        ...stagedNames.split("\n").filter(Boolean)
-      ])];
-      allChangedFiles.push(...gitFiles);
-      if (gitFiles.length > 0) {
-        try {
-          gitDiffContent = execSync("git diff HEAD --stat 2>/dev/null | head -30", {
-            cwd: workDir,
-            encoding: "utf-8",
-            timeout: 3e3,
-            stdio: ["pipe", "pipe", "pipe"]
-          }).trim();
-        } catch {
-        }
-      }
-    } catch {
-    }
+    const recentlyModifiedFiles = [];
     try {
       const recentFiles = execSync(
-        `find . -maxdepth 4 -type f \\( -name "*.ts" -o -name "*.tsx" -o -name "*.js" -o -name "*.jsx" -o -name "*.md" -o -name "*.json" -o -name "*.py" -o -name "*.rs" \\) -mmin -30 ! -path "*/node_modules/*" ! -path "*/.git/*" ! -path "*/dist/*" ! -path "*/build/*" ! -path "*/.next/*" ! -path "*/target/*" 2>/dev/null | head -30`,
+        `find . -maxdepth 5 -type f \\( -name "*.ts" -o -name "*.tsx" -o -name "*.js" -o -name "*.jsx" -o -name "*.md" -o -name "*.json" -o -name "*.py" -o -name "*.rs" -o -name "*.css" -o -name "*.html" \\) -mmin -5 ! -path "*/node_modules/*" ! -path "*/.git/*" ! -path "*/dist/*" ! -path "*/build/*" ! -path "*/.next/*" ! -path "*/target/*" ! -path "*/.claude/*" 2>/dev/null | head -20`,
         {
           cwd: workDir,
           encoding: "utf-8",
@@ -404,48 +488,37 @@ async function captureFileChanges(mind) {
         }
       ).trim();
       const recentFilesList = recentFiles.split("\n").filter(Boolean).map((f) => f.replace(/^\.\//, ""));
-      for (const file of recentFilesList) {
-        if (!allChangedFiles.includes(file)) {
-          allChangedFiles.push(file);
-        }
-      }
+      recentlyModifiedFiles.push(...recentFilesList);
     } catch {
     }
-    if (allChangedFiles.length === 0) {
-      debug("No file changes detected");
+    if (recentlyModifiedFiles.length === 0) {
+      debug("No recent file modifications detected in this session");
       return;
     }
-    debug(`Capturing ${allChangedFiles.length} changed files`);
-    const contentParts = [`## Files Modified This Session
+    debug(`Capturing ${recentlyModifiedFiles.length} recently modified files`);
+    const contentParts = [`## Files Actually Modified This Session (last 5 min)
 
-${allChangedFiles.map((f) => `- ${f}`).join("\n")}`];
-    if (gitDiffContent) {
-      contentParts.push(`
-## Git Changes Summary
-\`\`\`
-${gitDiffContent}
-\`\`\``);
-    }
+${recentlyModifiedFiles.map((f) => `- \u270F\uFE0F ${f}`).join("\n")}`];
     await mind.remember({
       type: "refactor",
-      summary: `Session edits: ${allChangedFiles.length} file(s) modified`,
+      summary: `\u270F\uFE0F Session: ${recentlyModifiedFiles.length} file(s) modified`,
       content: contentParts.join("\n"),
-      tool: "FileChanges",
+      tool: "SessionFileChanges",
       metadata: {
-        files: allChangedFiles,
-        fileCount: allChangedFiles.length,
-        captureMethod: "git-diff-plus-recent"
+        files: recentlyModifiedFiles,
+        fileCount: recentlyModifiedFiles.length,
+        captureMethod: "recent-mtime"
       }
     });
-    for (const file of allChangedFiles) {
+    for (const file of recentlyModifiedFiles) {
       const fileName = file.split("/").pop() || file;
       const isImportant = /^(README|CHANGELOG|package\.json|Cargo\.toml|\.env)/i.test(fileName);
       if (isImportant) {
         await mind.remember({
           type: "refactor",
-          summary: `Modified ${fileName}`,
+          summary: `\u270F\uFE0F Modified ${fileName}`,
           content: `File edited: ${file}
-This file was modified during the session.`,
+This file was actually modified during the session.`,
           tool: "FileEdit",
           metadata: {
             files: [file],
@@ -455,7 +528,7 @@ This file was modified during the session.`,
         debug(`Stored individual edit: ${fileName}`);
       }
     }
-    debug(`Stored file changes: ${allChangedFiles.length} files`);
+    debug(`Stored file changes: ${recentlyModifiedFiles.length} files`);
   } catch (error) {
     debug(`Failed to capture file changes: ${error}`);
   }
@@ -464,7 +537,16 @@ async function main() {
   try {
     const input = await readStdin();
     const hookInput = JSON.parse(input);
-    debug(`Session stopping: ${hookInput.session_id}`);
+    const sessionId = hookInput.session_id || hookInput.conversation_id;
+    debug(`Session stopping: ${sessionId}`);
+    const projectDir = hookInput.cwd || hookInput.workspace_roots && hookInput.workspace_roots[0];
+    debug(`Resolved projectDir: ${projectDir}`);
+    debug(`Current CLAUDE_PROJECT_DIR: ${process.env.CLAUDE_PROJECT_DIR}`);
+    debug(`workspace_roots: ${JSON.stringify(hookInput.workspace_roots)}`);
+    if (projectDir) {
+      process.env.CLAUDE_PROJECT_DIR = projectDir;
+      debug(`Set CLAUDE_PROJECT_DIR to: ${projectDir}`);
+    }
     const mind = await getMind();
     const stats = await mind.stats();
     await captureFileChanges(mind);

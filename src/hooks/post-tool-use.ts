@@ -79,7 +79,44 @@ async function main() {
     const input = await readStdin();
     const hookInput: HookInput = JSON.parse(input);
 
-    const { tool_name, tool_input, tool_response } = hookInput;
+    const { tool_name, tool_input } = hookInput;
+    
+    // Support both Claude Code (tool_response) and Cursor (tool_output)
+    const tool_response = hookInput.tool_response || hookInput.tool_output;
+
+    // Set project directory for getMind() - support both Claude Code and Cursor formats
+    if (!process.env.CLAUDE_PROJECT_DIR) {
+      let projectDir = hookInput.cwd 
+        || (hookInput.workspace_roots && hookInput.workspace_roots[0]);
+      
+      // Cursor postToolUse doesn't include workspace_roots, try to extract from file_path
+      if (!projectDir && tool_input?.file_path) {
+        const filePath = tool_input.file_path as string;
+        // Look for common project markers in the path
+        const markers = ['/src/', '/lib/', '/app/', '/components/', '/pages/', '/test/', '/spec/', '/hooks/', '/.cursor/', '/.git/'];
+        for (const marker of markers) {
+          const idx = filePath.indexOf(marker);
+          if (idx > 0) {
+            projectDir = filePath.substring(0, idx);
+            break;
+          }
+        }
+        // Fallback: use parent of file for top-level files
+        if (!projectDir && filePath.includes('/')) {
+          // Check if it's a known project file at root level
+          const fileName = filePath.split('/').pop() || '';
+          const rootFiles = ['package.json', 'Cargo.toml', 'go.mod', 'pyproject.toml', 'pom.xml', 'build.gradle'];
+          if (rootFiles.includes(fileName)) {
+            projectDir = filePath.substring(0, filePath.lastIndexOf('/'));
+          }
+        }
+      }
+      
+      if (projectDir) {
+        debug(`Setting CLAUDE_PROJECT_DIR: ${projectDir}`);
+        process.env.CLAUDE_PROJECT_DIR = projectDir;
+      }
+    }
 
     // Debug: Log all tool names to understand what we're receiving
     debug(`Tool received: ${tool_name}`);
@@ -189,6 +226,7 @@ async function main() {
 
 /**
  * Generate a summary based on tool type and input
+ * Clearly distinguishes read operations from modifications
  */
 function generateSummary(
   toolName: string,
@@ -199,22 +237,24 @@ function generateSummary(
     case "Read": {
       const path = toolInput?.file_path as string;
       const fileName = path?.split("/").pop() || "file";
-      const lines = toolOutput.split("\n").length;
-      return `Read ${fileName} (${lines} lines)`;
+      // Be clear this is a READ, not a modification
+      return `📖 Reviewed ${fileName}`;
     }
 
-    case "Edit": {
-      const path = toolInput?.file_path as string;
+    case "Edit":
+    case "StrReplace": {
+      const path = toolInput?.file_path as string || toolInput?.path as string;
       const fileName = path?.split("/").pop() || "file";
-      return `Edited ${fileName}`;
+      return `✏️ Modified ${fileName}`;
     }
 
     case "Write": {
-      const path = toolInput?.file_path as string;
+      const path = toolInput?.file_path as string || toolInput?.path as string;
       const fileName = path?.split("/").pop() || "file";
-      return `Created ${fileName}`;
+      return `📝 Created ${fileName}`;
     }
 
+    case "Shell":
     case "Bash": {
       const cmd = toolInput?.command as string;
       const shortCmd = cmd?.split("\n")[0].slice(0, 50) || "command";

@@ -56,19 +56,37 @@ interface MindConfig {
     minConfidence: number;
     /** Enable debug logging */
     debug: boolean;
+    /** Default search mode for all operations */
+    defaultSearchMode: SearchMode;
+    /** Enable adaptive retrieval by default */
+    defaultAdaptive: boolean;
+    /** Default minimum relevancy for adaptive retrieval */
+    defaultMinRelevancy: number;
+    /** Default adaptive strategy */
+    defaultAdaptiveStrategy: AdaptiveStrategy;
 }
 /** Default configuration */
 declare const DEFAULT_CONFIG: MindConfig;
-/** Hook input from Claude Code */
+/** Hook input from Claude Code or Cursor */
 interface HookInput {
-    session_id: string;
-    transcript_path?: string;
+    session_id?: string;
     cwd?: string;
+    tool_response?: unknown;
+    conversation_id?: string;
+    generation_id?: string;
+    workspace_roots?: string[];
+    tool_output?: string;
+    user_email?: string;
+    cursor_version?: string;
+    model?: string;
+    duration?: number;
+    status?: string;
+    loop_count?: number;
+    transcript_path?: string;
     hook_event_name?: string;
     permission_mode?: string;
     tool_name?: string;
     tool_input?: Record<string, unknown>;
-    tool_response?: unknown;
     tool_use_id?: string;
 }
 /** Hook output to Claude Code */
@@ -78,6 +96,52 @@ interface HookOutput {
     decision?: "block" | "approve" | "modify";
     reason?: string;
     modified_input?: Record<string, unknown>;
+}
+/** Search mode options */
+type SearchMode = "lex" | "sem" | "auto";
+/** Adaptive retrieval strategy */
+type AdaptiveStrategy = "combined" | "cliff" | "elbow" | "relative" | "absolute";
+/** Search options for find/ask operations */
+interface SearchOptions {
+    /** Number of results to return (default: 10) */
+    limit?: number;
+    /** Search mode: 'lex' (keyword), 'sem' (semantic), 'auto' (hybrid) */
+    mode?: SearchMode;
+    /** Enable adaptive retrieval to auto-determine result count */
+    adaptive?: boolean;
+    /** Minimum relevancy threshold for adaptive (0.0-1.0, default: 0.5) */
+    minRelevancy?: number;
+    /** Maximum results cap for adaptive (default: 25) */
+    maxK?: number;
+    /** Adaptive cutoff strategy (default: 'combined') */
+    adaptiveStrategy?: AdaptiveStrategy;
+}
+/** Ask options for Q&A operations */
+interface AskOptions extends SearchOptions {
+    /** Return grounding info with the answer */
+    includeGrounding?: boolean;
+}
+/** Grounding information for answer quality */
+interface GroundingInfo {
+    /** Grounding score from 0.0 to 1.0 */
+    score: number;
+    /** Quality label: LOW, MEDIUM, or HIGH */
+    label: "LOW" | "MEDIUM" | "HIGH";
+    /** Number of sentences in the answer */
+    sentenceCount: number;
+    /** Sentences supported by context */
+    groundedSentences: number;
+    /** True if answer may be hallucinated */
+    hasWarning: boolean;
+    /** Explanation if warning is present */
+    warningReason?: string;
+}
+/** Ask result with answer and optional grounding */
+interface AskResult {
+    answer: string;
+    grounding?: GroundingInfo;
+    /** Source hits used for the answer */
+    sources?: MemorySearchResult[];
 }
 /** Search result from memory */
 interface MemorySearchResult {
@@ -122,6 +186,7 @@ declare class Mind {
     private config;
     private sessionId;
     private initialized;
+    private resolvedMemoryPath;
     private constructor();
     /**
      * Open or create a Mind instance
@@ -139,18 +204,42 @@ declare class Mind {
         metadata?: Record<string, unknown>;
     }): Promise<string>;
     /**
-     * Search memories by query (uses fast lexical search)
+     * Search memories by query
+     *
+     * Uses hybrid search (auto) by default for better conceptual matching.
+     * Adaptive retrieval automatically determines optimal result count.
+     *
+     * @param query - Search query string
+     * @param options - Search options (mode, adaptive, etc.)
      */
-    search(query: string, limit?: number): Promise<MemorySearchResult[]>;
+    search(query: string, options?: SearchOptions): Promise<MemorySearchResult[]>;
     private searchUnlocked;
     /**
-     * Ask the memory a question (uses fast lexical search)
+     * Ask the memory a question
+     *
+     * Uses hybrid search (auto) by default for better semantic understanding.
+     * Can include grounding information to detect potential hallucinations.
+     *
+     * @param question - Question to ask
+     * @param options - Ask options (mode, grounding, etc.)
      */
-    ask(question: string): Promise<string>;
+    ask(question: string, options?: AskOptions): Promise<AskResult>;
+    /**
+     * Ask the memory a question (simplified API, returns string only)
+     *
+     * @deprecated Use ask() with options for full functionality
+     */
+    askSimple(question: string): Promise<string>;
     /**
      * Get context for session start
+     *
+     * Uses adaptive retrieval when a query is provided to get
+     * right-sized relevant context without noise.
+     *
+     * @param query - Optional query to find relevant memories
+     * @param options - Search options for relevant memory lookup
      */
-    getContext(query?: string): Promise<InjectedContext>;
+    getContext(query?: string, options?: SearchOptions): Promise<InjectedContext>;
     /**
      * Save a session summary
      */
@@ -231,4 +320,4 @@ declare function extractKeyInfo(toolName: string, output: string): string;
  */
 declare function classifyObservationType(toolName: string, output: string): "discovery" | "decision" | "problem" | "solution" | "pattern" | "warning" | "success" | "refactor" | "bugfix" | "feature";
 
-export { DEFAULT_CONFIG, type HookInput, type HookOutput, type InjectedContext, type MemorySearchResult, Mind, type MindConfig, type MindStats, type Observation, type ObservationMetadata, type ObservationType, type SessionSummary, classifyObservationType, debug, estimateTokens, extractKeyInfo, formatTimestamp, generateId, getMind, readStdin, resetMind, safeJsonParse, truncateToTokens, writeOutput };
+export { type AdaptiveStrategy, type AskOptions, type AskResult, DEFAULT_CONFIG, type GroundingInfo, type HookInput, type HookOutput, type InjectedContext, type MemorySearchResult, Mind, type MindConfig, type MindStats, type Observation, type ObservationMetadata, type ObservationType, type SearchMode, type SearchOptions, type SessionSummary, classifyObservationType, debug, estimateTokens, extractKeyInfo, formatTimestamp, generateId, getMind, readStdin, resetMind, safeJsonParse, truncateToTokens, writeOutput };

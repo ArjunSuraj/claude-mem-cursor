@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "./hooks/claude-brain/run-hook.sh smart-install",
+        "timeout": 30
+      },
+      {
+        "command": "./hooks/claude-brain/run-hook.sh session-start",
+        "timeout": 10
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "./hooks/claude-brain/run-hook.sh before-submit-prompt",
+        "timeout": 5
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "./hooks/claude-brain/run-hook.sh post-tool-use",
+        "timeout": 10
+      }
+    ],
+    "afterAgentResponse": [
+      {
+        "command": "./hooks/claude-brain/run-hook.sh after-agent-response",
+        "timeout": 10
+      }
+    ],
+    "stop": [
+      {
+        "command": "./hooks/claude-brain/run-hook.sh stop",
+        "timeout": 30
+      }
+    ]
+  }
+}

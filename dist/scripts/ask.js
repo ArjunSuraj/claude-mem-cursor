@@ -70,11 +70,59 @@ async function loadSDK() {
   await ensureDeps();
   return await import('@memvid/sdk');
 }
+function parseArgs(args) {
+  const result = {
+    question: "",
+    mode: "auto",
+    // Default to hybrid
+    showGrounding: false,
+    showSources: false,
+    adaptive: true,
+    // Default to adaptive
+    limit: 5
+  };
+  const questionParts = [];
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i];
+    if (arg === "--mode" || arg === "-m") {
+      const mode = args[++i];
+      if (mode === "lex" || mode === "sem" || mode === "auto") {
+        result.mode = mode;
+      }
+    } else if (arg === "--grounding") {
+      result.showGrounding = true;
+    } else if (arg === "--sources") {
+      result.showSources = true;
+    } else if (arg === "--adaptive") {
+      result.adaptive = true;
+    } else if (arg === "--no-adaptive") {
+      result.adaptive = false;
+    } else if (arg === "--limit" || arg === "-l") {
+      result.limit = parseInt(args[++i] || "5", 10);
+    } else if (!arg.startsWith("-")) {
+      questionParts.push(arg);
+    }
+    i++;
+  }
+  result.question = questionParts.join(" ");
+  return result;
+}
 async function main() {
-  const args = process.argv.slice(2);
-  const question = args.join(" ");
-  if (!question) {
-    console.error("Usage: ask.js <question>");
+  const args = parseArgs(process.argv.slice(2));
+  if (!args.question) {
+    console.error("Usage: ask.js <question> [options]");
+    console.error("\nOptions:");
+    console.error("  --mode, -m      Search mode: lex, sem, auto (default: auto)");
+    console.error("  --grounding     Show grounding info (hallucination detection)");
+    console.error("  --sources       Show source memories used for the answer");
+    console.error("  --adaptive      Enable adaptive retrieval (default: true)");
+    console.error("  --no-adaptive   Disable adaptive retrieval");
+    console.error("  --limit, -l     Number of source documents (default: 5)");
+    console.error("\nExamples:");
+    console.error('  ask.js "What was I working on yesterday?"');
+    console.error('  ask.js "How did I fix the auth bug?" --grounding');
+    console.error('  ask.js "What are the key decisions?" --sources');
     process.exit(1);
   }
   const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
@@ -87,11 +135,63 @@ async function main() {
   }
   try {
     const mv = memvid;
-    const result = await mv.ask(question, { k: 5, mode: "lex" });
+    let askOptions = {
+      k: args.limit,
+      mode: args.mode
+    };
+    if (args.adaptive) {
+      askOptions.adaptive = true;
+      askOptions.minRelevancy = 0.5;
+      askOptions.maxK = 15;
+      askOptions.adaptiveStrategy = "combined";
+    }
+    let modeLabel = args.mode === "auto" ? "hybrid" : args.mode === "sem" ? "semantic" : "lexical";
+    console.log(`Asking (${modeLabel}${args.adaptive ? " + adaptive" : ""})...
+`);
+    let result;
+    try {
+      result = await mv.ask(args.question, askOptions);
+    } catch (askError) {
+      const errorMessage = askError instanceof Error ? askError.message : String(askError);
+      if ((args.mode === "sem" || args.mode === "auto") && (errorMessage.includes("embedding") || errorMessage.includes("vector") || errorMessage.includes("LexIndex") || errorMessage.includes("index"))) {
+        console.log("Note: Falling back to lexical search (embeddings/index not available)\n");
+        askOptions = { k: args.limit, mode: "lex" };
+        if (args.adaptive) {
+          askOptions.adaptive = true;
+          askOptions.minRelevancy = 0.5;
+          askOptions.maxK = 15;
+          askOptions.adaptiveStrategy = "combined";
+        }
+        modeLabel = "lexical (fallback)";
+        result = await mv.ask(args.question, askOptions);
+      } else {
+        throw askError;
+      }
+    }
     if (result.answer) {
       console.log("Answer:", result.answer);
+      if (args.showGrounding && result.grounding) {
+        const g = result.grounding;
+        const labelColor = g.label === "HIGH" ? "\x1B[32m" : g.label === "MEDIUM" ? "\x1B[33m" : "\x1B[31m";
+        const reset = "\x1B[0m";
+        console.log("\n--- Grounding Info ---");
+        console.log(`Score: ${(g.score * 100).toFixed(0)}% ${labelColor}[${g.label}]${reset}`);
+        console.log(`Grounded: ${g.grounded_sentences || 0}/${g.sentence_count || 0} sentences`);
+        if (g.has_warning) {
+          console.log(`\u26A0\uFE0F  Warning: ${g.warning_reason || "Answer may not be well-grounded"}`);
+        }
+      }
+      if (args.showSources && result.hits && result.hits.length > 0) {
+        console.log("\n--- Sources ---");
+        for (const hit of result.hits.slice(0, 5)) {
+          const title = hit.title || "Untitled";
+          const score = hit.score?.toFixed(2) || "N/A";
+          console.log(`\u2022 [${score}] ${title}`);
+        }
+      }
     } else {
-      const searchResults = await mv.find(question, { k: 5, mode: "lex" });
+      console.log("No direct answer found. Searching for relevant memories...\n");
+      const searchResults = await mv.find(args.question, askOptions);
       if (!searchResults.hits || searchResults.hits.length === 0) {
         console.log("No relevant memories found for your question.");
         process.exit(0);
@@ -99,8 +199,9 @@ async function main() {
       console.log("Relevant memories:\n");
       for (const hit of searchResults.hits) {
         const title = hit.title || "Untitled";
+        const score = hit.score?.toFixed(2) || "N/A";
         const snippet = (hit.snippet || "").slice(0, 300).replace(/\n/g, " ");
-        console.log(`\u2022 ${title}`);
+        console.log(`\u2022 [${score}] ${title}`);
         console.log(`  ${snippet}${snippet.length >= 300 ? "..." : ""}
 `);
       }

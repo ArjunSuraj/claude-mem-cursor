@@ -22,11 +22,9 @@ const MIN_OBSERVATIONS_FOR_SUMMARY = 3;
 
 /**
  * Capture file modifications at session end
- * WORKAROUND for Claude Code bug: PostToolUse hooks don't fire for Edit operations
- *
- * Captures both:
- * 1. Git tracked files that changed (git diff)
- * 2. Recently modified files in untracked directories (find -mmin)
+ * 
+ * Only captures files ACTUALLY modified during this session (last 5 minutes).
+ * Does NOT capture pre-existing uncommitted git changes.
  */
 async function captureFileChanges(mind: Awaited<ReturnType<typeof getMind>>) {
   try {
@@ -34,57 +32,13 @@ async function captureFileChanges(mind: Awaited<ReturnType<typeof getMind>>) {
     const memoryPath = mind.getMemoryPath();
     const workDir = memoryPath.replace(/\/\.claude\/.*$/, "");
 
-    const allChangedFiles: string[] = [];
-    let gitDiffContent = "";
+    const recentlyModifiedFiles: string[] = [];
 
-    // 1. Get git tracked changes (staged and unstaged)
-    // Use shorter timeouts to avoid blocking session end
-    try {
-      const diffNames = execSync("git diff --name-only HEAD 2>/dev/null || git diff --name-only 2>/dev/null || echo ''", {
-        cwd: workDir,
-        encoding: "utf-8",
-        timeout: 3000,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      }).trim();
-
-      const stagedNames = execSync("git diff --cached --name-only 2>/dev/null || echo ''", {
-        cwd: workDir,
-        encoding: "utf-8",
-        timeout: 3000,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      }).trim();
-
-      const gitFiles = [...new Set([
-        ...diffNames.split("\n").filter(Boolean),
-        ...stagedNames.split("\n").filter(Boolean),
-      ])];
-
-      allChangedFiles.push(...gitFiles);
-
-      // Get git diff stat for tracked files
-      if (gitFiles.length > 0) {
-        try {
-          gitDiffContent = execSync("git diff HEAD --stat 2>/dev/null | head -30", {
-            cwd: workDir,
-            encoding: "utf-8",
-            timeout: 3000,
-            stdio: ['pipe', 'pipe', 'pipe'],
-          }).trim();
-        } catch {
-          // Ignore
-        }
-      }
-    } catch {
-      // Not a git repo or git not available - continue to find recent files
-    }
-
-    // 2. Find recently modified files (last 30 minutes) in common code directories
-    // This catches changes in untracked directories
-    // Use -maxdepth to limit search and exclude common large dirs for speed
-    // Reduced timeout and scope to avoid hanging
+    // Only find files modified in the last 5 minutes (likely from this session)
+    // This avoids capturing pre-existing uncommitted changes
     try {
       const recentFiles = execSync(
-        `find . -maxdepth 4 -type f \\( -name "*.ts" -o -name "*.tsx" -o -name "*.js" -o -name "*.jsx" -o -name "*.md" -o -name "*.json" -o -name "*.py" -o -name "*.rs" \\) -mmin -30 ! -path "*/node_modules/*" ! -path "*/.git/*" ! -path "*/dist/*" ! -path "*/build/*" ! -path "*/.next/*" ! -path "*/target/*" 2>/dev/null | head -30`,
+        `find . -maxdepth 5 -type f \\( -name "*.ts" -o -name "*.tsx" -o -name "*.js" -o -name "*.jsx" -o -name "*.md" -o -name "*.json" -o -name "*.py" -o -name "*.rs" -o -name "*.css" -o -name "*.html" \\) -mmin -5 ! -path "*/node_modules/*" ! -path "*/.git/*" ! -path "*/dist/*" ! -path "*/build/*" ! -path "*/.next/*" ! -path "*/target/*" ! -path "*/.claude/*" 2>/dev/null | head -20`,
         {
           cwd: workDir,
           encoding: "utf-8",
@@ -94,55 +48,45 @@ async function captureFileChanges(mind: Awaited<ReturnType<typeof getMind>>) {
       ).trim();
 
       const recentFilesList = recentFiles.split("\n").filter(Boolean).map(f => f.replace(/^\.\//, ""));
-
-      // Add files not already in the list
-      for (const file of recentFilesList) {
-        if (!allChangedFiles.includes(file)) {
-          allChangedFiles.push(file);
-        }
-      }
+      recentlyModifiedFiles.push(...recentFilesList);
     } catch {
-      // find command failed, continue with what we have
+      // find command failed, continue
     }
 
-    if (allChangedFiles.length === 0) {
-      debug("No file changes detected");
+    // If no recent file modifications, don't create a misleading entry
+    if (recentlyModifiedFiles.length === 0) {
+      debug("No recent file modifications detected in this session");
       return;
     }
 
-    debug(`Capturing ${allChangedFiles.length} changed files`);
+    debug(`Capturing ${recentlyModifiedFiles.length} recently modified files`);
 
-    // Build content summary
-    const contentParts = [`## Files Modified This Session\n\n${allChangedFiles.map(f => `- ${f}`).join("\n")}`];
-
-    if (gitDiffContent) {
-      contentParts.push(`\n## Git Changes Summary\n\`\`\`\n${gitDiffContent}\n\`\`\``);
-    }
+    // Build content summary - be clear these are actual modifications
+    const contentParts = [`## Files Actually Modified This Session (last 5 min)\n\n${recentlyModifiedFiles.map(f => `- ✏️ ${f}`).join("\n")}`];
 
     // Store the changes as a memory
     await mind.remember({
       type: "refactor",
-      summary: `Session edits: ${allChangedFiles.length} file(s) modified`,
+      summary: `✏️ Session: ${recentlyModifiedFiles.length} file(s) modified`,
       content: contentParts.join("\n"),
-      tool: "FileChanges",
+      tool: "SessionFileChanges",
       metadata: {
-        files: allChangedFiles,
-        fileCount: allChangedFiles.length,
-        captureMethod: "git-diff-plus-recent",
+        files: recentlyModifiedFiles,
+        fileCount: recentlyModifiedFiles.length,
+        captureMethod: "recent-mtime",
       },
     });
 
     // Also store individual entries for important file types (README, config, etc.)
-    // so they're searchable by name
-    for (const file of allChangedFiles) {
+    for (const file of recentlyModifiedFiles) {
       const fileName = file.split("/").pop() || file;
       const isImportant = /^(README|CHANGELOG|package\.json|Cargo\.toml|\.env)/i.test(fileName);
 
       if (isImportant) {
         await mind.remember({
           type: "refactor",
-          summary: `Modified ${fileName}`,
-          content: `File edited: ${file}\nThis file was modified during the session.`,
+          summary: `✏️ Modified ${fileName}`,
+          content: `File edited: ${file}\nThis file was actually modified during the session.`,
           tool: "FileEdit",
           metadata: {
             files: [file],
@@ -153,7 +97,7 @@ async function captureFileChanges(mind: Awaited<ReturnType<typeof getMind>>) {
       }
     }
 
-    debug(`Stored file changes: ${allChangedFiles.length} files`);
+    debug(`Stored file changes: ${recentlyModifiedFiles.length} files`);
   } catch (error) {
     debug(`Failed to capture file changes: ${error}`);
   }
@@ -165,7 +109,22 @@ async function main() {
     const input = await readStdin();
     const hookInput: HookInput = JSON.parse(input);
 
-    debug(`Session stopping: ${hookInput.session_id}`);
+    // Support both Claude Code (session_id) and Cursor (conversation_id)
+    const sessionId = hookInput.session_id || hookInput.conversation_id;
+    debug(`Session stopping: ${sessionId}`);
+
+    // Set project directory for getMind() - support both Claude Code and Cursor formats
+    const projectDir = hookInput.cwd 
+      || (hookInput.workspace_roots && hookInput.workspace_roots[0]);
+    
+    debug(`Resolved projectDir: ${projectDir}`);
+    debug(`Current CLAUDE_PROJECT_DIR: ${process.env.CLAUDE_PROJECT_DIR}`);
+    debug(`workspace_roots: ${JSON.stringify(hookInput.workspace_roots)}`);
+    
+    if (projectDir) {
+      process.env.CLAUDE_PROJECT_DIR = projectDir;
+      debug(`Set CLAUDE_PROJECT_DIR to: ${projectDir}`);
+    }
 
     // Initialize mind
     const mind = await getMind();
